@@ -52,7 +52,7 @@ def validate_control_options(options: dict[str, Any]) -> None:
     """Validate safety options at both the UI and stored-config boundaries."""
     bounds = {
         CONF_MAX_CONTROL_POWER_W: (100, 50000),
-        "control_max_data_age": (10, 300),
+        "control_max_data_age": (0, 300),
         "charge_max_duration_minutes": (0, 1440),
         CONF_HOLD_SOC_OFFSET: HOLD_SOC_OFFSET_RANGE,
         CONF_GRID_TARGET_W: (-20000, 20000),
@@ -70,7 +70,7 @@ def validate_control_options(options: dict[str, Any]) -> None:
             raise ValueError(f"Invalid value for {key}")
         if key in ("control_max_data_age", "charge_max_duration_minutes", CONF_MAX_CONTROL_POWER_W) and value != int(value):
             raise ValueError(f"{key} must be a whole number")
-    for key in ("auto_resume_on_recovery", "residual_guard_track_soc", CONF_HOLD_USE_DISCHARGE_LIMIT):
+    for key in ("auto_resume_on_recovery", "restore_inverter_control", "residual_guard_track_soc", CONF_HOLD_USE_DISCHARGE_LIMIT):
         if key in options and not isinstance(options[key], bool):
             raise ValueError(f"{key} must be a boolean")
 
@@ -159,7 +159,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         data_schema = vol.Schema(
             {
                 vol.Required(CONF_HOST): str,
-                vol.Required(CONF_MODBUS_TIMEOUT, default=DEFAULT_MODBUS_TIMEOUT): vol.All(int, vol.Range(min=10, max=3600)),
+                vol.Required(CONF_MODBUS_TIMEOUT, default=DEFAULT_MODBUS_TIMEOUT): vol.All(int, vol.Range(min=1)),
                 vol.Required(CONF_INVERTER_TYPE, default=INVERTER_TYPE_HYBRID): SelectSelector(
                     SelectSelectorConfig(
                         options=[
@@ -302,11 +302,12 @@ class KostalOptionsFlowHandler(config_entries.OptionsFlow):
                     CONF_MAX_CONTROL_POWER_W,
                     description={"suggested_value": current.get(CONF_MAX_CONTROL_POWER_W)},
                 ): _number_selector(100, 50000, 100, "W"),
-                vol.Optional("auto_resume_on_recovery", default=current.get("auto_resume_on_recovery", False)): BooleanSelector(),
-                vol.Optional("residual_guard_track_soc", default=current.get("residual_guard_track_soc", True)): BooleanSelector(),
-                vol.Optional("control_max_data_age", default=current.get("control_max_data_age", 60)):
-                    _number_selector(10, 300, 1, "s"),
-                vol.Optional("charge_max_duration_minutes", default=current.get("charge_max_duration_minutes", 60)):
+                vol.Optional("auto_resume_on_recovery", default=current.get("auto_resume_on_recovery", True)): BooleanSelector(),
+                vol.Optional("restore_inverter_control", default=current.get("restore_inverter_control", True)): BooleanSelector(),
+                vol.Optional("residual_guard_track_soc", default=current.get("residual_guard_track_soc", False)): BooleanSelector(),
+                vol.Optional("control_max_data_age", default=current.get("control_max_data_age", 0)):
+                    _number_selector(0, 300, 1, "s"),
+                vol.Optional("charge_max_duration_minutes", default=current.get("charge_max_duration_minutes", 0)):
                     _number_selector(0, 1440, 1, "min"),
                 vol.Optional(
                     CONF_HOLD_SOC_OFFSET,

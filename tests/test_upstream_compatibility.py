@@ -99,7 +99,8 @@ async def test_option_form_preserves_fork_policies_and_can_disable_deadline(data
     flow = KostalOptionsFlowHandler(); flow.hass = hass
     old = {'max_control_power_w': 8500, 'auto_resume_on_recovery': False,
            'charge_max_duration_minutes': 180, 'control_max_data_age': 60,
-           'hold_use_discharge_limit': True, 'allow_http_firmware_fallback': False}
+           'hold_use_discharge_limit': True, 'residual_guard_track_soc': True,
+           'allow_http_firmware_fallback': False}
     flow.config_entry = SimpleNamespace(entry_id='test', options=old)
     hass.data[DOMAIN] = {'test': data}
     _apply_safety_options(old, data); _apply_grid_control_options(old, data); _apply_hold_options(old, data)
@@ -182,3 +183,62 @@ async def test_unlimited_new_session_does_not_inherit_previous_deadline(data, ha
     assert charge.is_on and charge._charge_deadline is None
     assert charge._deadline_timer is None and not charge._deadline_expired()
     await charge.async_turn_off()
+
+
+async def test_existing_upstream_options_keep_policy_defaults(data, hass):
+    old = {'hold_use_discharge_limit': True, 'hold_soc_offset': 2}
+    _apply_safety_options(old, data); _apply_hold_options(old, data)
+    assert data.auto_resume_on_recovery and data.restore_inverter_control
+    assert data.charge_max_duration_minutes == 0
+    assert data.control_max_data_age == 0 and not data.residual_guard_track_soc
+    healthy(data)
+    data.last_control_update -= 3600
+    assert data.control_data_fresh()  # age cutoff is opt-in
+    charge = KostalChargeStartSwitch(data, 'test'); charge.hass = hass
+    charge._schedule_start_loop = Mock()
+    await charge.async_turn_on()
+    assert charge._charge_deadline is None and charge._should_auto_resume_on_recovery()
+    charge.handle_connection_lost()
+    assert charge.is_on and charge._resume_pending
+    await charge.async_turn_off()
+    flow = KostalOptionsFlowHandler(); flow.hass = hass
+    flow.config_entry = SimpleNamespace(entry_id='test', options=old)
+    hass.data[DOMAIN] = {'test': data}
+    defaults = (await flow.async_step_init())['data_schema']({})
+    for key in ('auto_resume_on_recovery', 'restore_inverter_control'):
+        assert defaults[key] is True
+    assert defaults['residual_guard_track_soc'] is False
+    assert defaults['charge_max_duration_minutes'] == defaults['control_max_data_age'] == 0
+
+
+@pytest.mark.parametrize('restore,state,expected', [(True,'on',True),(False,'on',False),(True,'off',False)])
+async def test_inverter_control_restart_policy(data, hass, restore, state, expected):
+    from custom_components.kostal_modbus_control.switch import KostalInverterControlSwitch
+    _apply_safety_options({'restore_inverter_control':restore}, data)
+    control = KostalInverterControlSwitch(data, 'test'); control.hass = hass
+    control.async_get_last_state = AsyncMock(return_value=SimpleNamespace(state=state))
+    control._schedule_start_loop = Mock()
+    await control.async_added_to_hass()
+    assert control.is_on is expected
+    assert control._schedule_start_loop.called is expected
+
+
+@pytest.mark.parametrize('age_limit,allowed', [(0,True),(60,False)])
+async def test_external_grid_age_policy_covers_transport_and_repeat(data, hass, age_limit, allowed):
+    from datetime import datetime, timezone, timedelta
+    from custom_components.kostal_modbus_control.switch import KostalInverterControlSwitch
+    healthy(data); data.control_max_data_age = age_limit
+    data.source_grid_power_entity = 'sensor.grid'
+    stamp = datetime.now(timezone.utc)-timedelta(hours=1)
+    hass.states.get = lambda _: SimpleNamespace(state='200',last_reported=stamp,last_updated=stamp)
+    control = KostalInverterControlSwitch(data, 'test'); control.hass = hass; control._attr_is_on = True
+    control._last_grid_reading = stamp
+    data.last_inverter_control_setpoint_w = 100
+    control._write_power_setpoint = AsyncMock()
+    assert control._write_allowed() is allowed
+    if allowed:
+        await control._calculate_and_write()
+        control._write_power_setpoint.assert_awaited_once_with(100)
+    else:
+        with pytest.raises(ValueError): await control._calculate_and_write()
+        control._write_power_setpoint.assert_not_awaited()

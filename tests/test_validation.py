@@ -15,19 +15,19 @@ from custom_components.kostal_modbus_control.number import (
 )
 
 
-@pytest.mark.parametrize('value', [-1, 0, 9, 3601, True, 30.5, '30', float('nan'), float('inf')])
+@pytest.mark.parametrize('value', [-1, 0, True, 30.5, '30', float('nan'), float('inf')])
 def test_invalid_timeouts(value):
     with pytest.raises(ValueError):
         validate_modbus_timeout(value)
 
 
-@pytest.mark.parametrize('value', [10, 30, 3600])
+@pytest.mark.parametrize('value', [1, 9, 10, 30, 3600, 3601, 86400])
 def test_valid_timeouts(value):
     assert validate_modbus_timeout(value) == value
 
 
 @pytest.mark.parametrize('options', [
-    {'control_max_data_age': float('nan')}, {'control_max_data_age': 9},
+    {'control_max_data_age': float('nan')}, {'control_max_data_age': -1},
     {'charge_max_duration_minutes': -1}, {'charge_max_duration_minutes': 1.5},
     {'auto_resume_on_recovery': 'false'}, {'external_control_ema_alpha': float('inf')},
 ])

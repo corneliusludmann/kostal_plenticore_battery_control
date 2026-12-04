@@ -55,8 +55,9 @@ def test_runtime_safety_options_reject_invalid_stored_values(data, options):
 
 def test_runtime_safety_defaults_and_explicit_options(data):
     _apply_safety_options({}, data)
-    assert not data.auto_resume_on_recovery
-    assert data.charge_max_duration_minutes == 60
+    assert data.auto_resume_on_recovery
+    assert data.charge_max_duration_minutes == 0
+    assert data.control_max_data_age == 0
     _apply_safety_options({'auto_resume_on_recovery': True, 'control_max_data_age': 30,
                           'charge_max_duration_minutes': 10}, data)
     assert data.auto_resume_on_recovery

@@ -57,8 +57,8 @@ async def test_initial_config_form_serializes_and_enforces_timeout_range():
         {'type': 'select'} if isinstance(schema, SelectSelector) else voluptuous_serialize.UNSUPPORTED)
     timeout = next(field for field in fields if field['name'] == CONF_MODBUS_TIMEOUT)
     assert timeout['type'] == 'integer'
-    assert timeout['valueMin'] == 10 and timeout['valueMax'] == 3600
-    for value in (9, 3601):
+    assert timeout['valueMin'] == 1 and 'valueMax' not in timeout
+    for value in (0, -1):
         with pytest.raises(vol.Invalid):
             result['data_schema']({'host': 'unused', CONF_MODBUS_TIMEOUT: value, 'inverter_type': 'hybrid'})
 

@@ -29,15 +29,17 @@ loaded), install `homeassistant==2026.11.1 pymodbus`, then run:
 python tools/ha_smoke.py
 python tools/ha_poll_shutdown_smoke.py
 python tools/ha_entry_smoke.py
+python tools/ha_entry_smoke.py --upstream
 ```
 
 The first uses real form serialization, entity platforms and RestoreNumber hooks;
 the second real coordinator refresh/shutdown and Modbus locking. The third sets
 up the full integration, charges/stops/holds through HA services, checks downward
 guard tracking, reloads with restored number values, and unloads all platforms.
-Transport is simulated; the dedicated poll shutdown tool mocks successful platform
+The full-entry tool runs both the explicit fork profile and unconfigured upstream
+defaults (including upward-only tracking). Transport is simulated; the dedicated poll shutdown tool mocks successful platform
 unload, while the full-entry tool performs the actual HA unload.
 
 All three passed separately with HA 2026.10.4 and 2026.11.1. The unit suite passed
-227 tests. No live instance or hardware is exercised; physical inverter timeout
+235 tests. No live instance or hardware is exercised; physical inverter timeout
 behavior and other HA versions are not certified by these checks.

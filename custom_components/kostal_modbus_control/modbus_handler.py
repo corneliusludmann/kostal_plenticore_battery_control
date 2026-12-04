@@ -13,14 +13,13 @@ CONTROL_WRITE_GUARD: ContextVar[Callable[[], bool] | None] = ContextVar("kostal_
 
 
 def validate_modbus_timeout(value):
-    """Validate the supported configured inverter timeout, without coercion.
+    """Keep legacy positive integer timeouts without an artificial range cap.
 
-    This value must match the inverter setting. A range check alone cannot
-    verify that setting. The 10..3600 range is a software policy, not a
-    claim about a separate manufacturer register or its allowed range.
+    This must match the inverter setting; never silently clamp a saved value.
+    Zero/negative intervals cannot describe a working watchdog configuration.
     """
-    if isinstance(value, bool) or not isinstance(value, int) or not 10 <= value <= 3600:
-        raise ValueError("Modbus timeout must be an integer between 10 and 3600 seconds")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("Modbus timeout must be a positive integer in seconds")
     return value
 
 

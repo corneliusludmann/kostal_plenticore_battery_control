@@ -160,4 +160,6 @@ def data():
                               read_int16=AsyncMock(return_value=0), last_write_time=__import__("time").time())
     # Most unit tests start in an established session. Startup silence is
     # exercised separately with a freshly constructed production KostalData.
-    return KostalData(handler=handler, soc_limits_ready=True, last_stop_time=0)
+    return KostalData(handler=handler, soc_limits_ready=True, last_stop_time=0,
+                      restore_inverter_control=False, auto_resume_on_recovery=False, charge_max_duration_minutes=60,
+                      control_max_data_age=60, residual_guard_track_soc=True)

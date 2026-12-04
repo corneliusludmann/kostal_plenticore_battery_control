@@ -1646,15 +1646,17 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Restore inverter control state after HA restart."""
         last = await self.async_get_last_state()
-        # Control requires a new explicit start after a Home Assistant restart.
-        self._attr_is_on = False
+        self._attr_is_on = bool(self._data.restore_inverter_control and last is not None and last.state == "on")
+        if self._attr_is_on:
+            self._schedule_start_loop("state restore")
 
         self.async_write_ha_state()
 
     def _write_allowed(self) -> bool:
         reading = self._grid_reading_time()
         return (super()._write_allowed() and reading is not None and reading.tzinfo is not None
-                and 0 <= (datetime.now(timezone.utc) - reading).total_seconds() <= self._data.control_max_data_age
+                and (self._data.control_max_data_age == 0
+                     or 0 <= (datetime.now(timezone.utc) - reading).total_seconds() <= self._data.control_max_data_age)
                 and self._get_float_state(self._data.source_grid_power_entity) is not None)
 
     def _get_float_state(self, entity_id: str | None) -> float | None:
@@ -1776,7 +1778,7 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
         if reading_time is None or reading_time.tzinfo is None:
             raise ValueError("Grid measurement has no valid timestamp")
         age = (datetime.now(timezone.utc) - reading_time).total_seconds()
-        if not 0 <= age <= self._data.control_max_data_age or self._get_float_state(self._data.source_grid_power_entity) is None:
+        if (self._data.control_max_data_age != 0 and not 0 <= age <= self._data.control_max_data_age) or self._get_float_state(self._data.source_grid_power_entity) is None:
             raise ValueError("Grid measurement is stale or non-finite")
         last_setpoint = self._data.last_inverter_control_setpoint_w
         if reading_time is not None and reading_time == self._last_grid_reading and last_setpoint is not None:

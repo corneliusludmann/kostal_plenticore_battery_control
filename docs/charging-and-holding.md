@@ -27,7 +27,7 @@ used by the control code.
 | --- | --- |
 | Stop/unload revoke writers, serialize mode transitions, drain tasks and recheck permission at the transport lock | A queued command must not restart a stopped charge or renew another mode's watchdog after Stop completes. |
 | Whole coordinator polls are cancelled before closing either handler | A removed integration must not reconnect to the inverter/KSEM. Upstream's new static-read cache is retained. |
-| Valid, recent battery readings and Modbus control mode required for writes | Old readings or failed communication must not authorize indefinite charging/holding. Poll start, not publication time, determines conservative age. |
+| Valid battery readings and Modbus control mode required for writes; optional measurement-age limit | Failed communication and invalid readings revoke control. If an age limit is enabled, poll start, not publication time, determines conservative age. |
 | Poll and SOC-write failures revoke sessions through the same recovery policy | A healthy read after a failed limit write must not accidentally restart a session with recovery disabled. |
 | Serialized SOC updates, restore barrier, acknowledged maximum and pending releases | Numbers and holds share registers and watchdogs. A hold cannot write a minimum above an unacknowledged maximum; a failed release must be retried. |
 | Upstream's own inverter minimum SOC is respected everywhere | Every minimum writer, including the additional guard and release paths, uses the device floor. An incompatible maximum is rejected/deferred instead of lowering that floor. |
@@ -52,11 +52,12 @@ are retained. No config-entry recreation is necessary for these code changes.
 
 | Option | Default on this branch | Behavior |
 | --- | --- | --- |
-| `auto_resume_on_recovery` | `false` | Existing fork setting remains effective. Enable to resume eligible control modes after a fault and settling; never extends a charge deadline. |
-| `charge_max_duration_minutes` | `60` | Counts startup waits and outages. **0 disables the deadline**, allowing upstream-style continuous Charge Start. Changes apply to the next session. |
-| `control_max_data_age` | `60` seconds | Allowed 10–300 whole seconds. A slow optional KSEM read can intentionally make the battery sample too old to authorize control. |
+| `auto_resume_on_recovery` | `true` | Preserve upstream recovery for eligible modes. Explicit false retains the fork policy; recovery never extends a charge deadline. |
+| `restore_inverter_control` | `true` | Restore a previously enabled external-grid Inverter Control after HA restart, as upstream does. False retains the fork policy. Charge/Discharge Start are still not restored. |
+| `charge_max_duration_minutes` | `0` | Counts startup waits and outages. **0 disables the deadline**, allowing upstream-style continuous Charge Start. Changes apply to the next session. |
+| `control_max_data_age` | `0` | 0 disables the optional age cutoff; 1–300 whole seconds enables it for battery and external-grid readings. A slow optional KSEM read can then make the battery sample too old. Invalid/nonfinite readings and failed communication still revoke control. |
 | `max_control_power_w` | unset | Same optional 100–50000 whole-W override as the fork. Blank restores automatic estimation. Existing fixed requests are retained and clamped at execution. |
-| `residual_guard_track_soc` | `true` | New boolean. Default preserves the old fork's downward/upward guard behavior even when its options never contained this key. Set false for upstream's upward-only ratchet. |
+| `residual_guard_track_soc` | `false` | Preserve upstream's upward-only ratchet. Set true for the old fork's downward/upward residual-guard behavior. |
 | `hold_use_discharge_limit`, `hold_soc_offset` | upstream defaults / saved value | Existing settings retained. A conflicting minimum-SOC hold may still use 1040 until an adequate maximum has been acknowledged. |
 
 The guard policy only changes the **additional residual-discharge guard** while
@@ -98,13 +99,53 @@ Operational state already used to understand a charge session (fault, pending
 release, remaining session time) stays with the controlling entities. These are
 not new standalone debug sensors.
 
+## Upgrade compatibility and explicit fork configuration
+
+Entries with no new option keys keep upstream policies: no session deadline, no
+measurement-age cutoff, automatic recovery, upward-only residual guard, and
+restoration of Inverter Control. Saved explicit options take precedence. No
+heuristic tries to identify whether an entry came from a fork.
+
+To replace the archived fork, explicitly set these options in Configure before
+resuming controls (retain your actual saved duration and power override):
+
+```yaml
+auto_resume_on_recovery: false
+restore_inverter_control: false
+charge_max_duration_minutes: 60  # or the duration already saved in your fork
+control_max_data_age: 60
+residual_guard_track_soc: true
+```
+
+This is an options reference, not a YAML integration configuration. Keep existing
+`max_control_power_w`, hold settings and number values. The new keys
+`restore_inverter_control` and `residual_guard_track_soc` may be absent from older
+forks and must be selected explicitly. The same
+applies when upgrading from the first revision of this branch.
+
+Positive integer Modbus timeouts are retained without clamping, including values
+outside the old fork's artificial 10–3600 range. They must match the inverter;
+zero, negative and noninteger values remain invalid. Existing upstream option
+ranges are preserved. No config-entry recreation or storage schema migration is
+required.
+
+Backward compatibility means preserving supported configuration and policy
+defaults, not reproducing faulty writes. Observable correctness changes remain:
+startup and control stops (including block controls) impose a timeout-plus-buffer
+write-silence period; invalid data or inconsistent SOC pairs prevent starts;
+queued writes are revoked on Stop; corrected power scaling/clamping can change
+actual setpoints. Automations must allow this settling time and handle unavailable
+inputs. A missing configured Predbat target no longer falls back to uncontrolled
+charging. An unreadable battery-management-mode register cannot authorize control.
+These corrections are shared by both policy profiles.
+
 ## Switching from the archived fork
 
 1. Keep the archived snapshot available for rollback and back up the existing HA
    configuration. Keep the same integration/config entry and entity identities.
-2. Compare saved options with the table. Existing fork settings retain their
-   meaning. New `residual_guard_track_soc` defaults to the old fork behavior;
-   use duration 0 only if continuous sessions are actually desired.
+2. Apply the explicit fork configuration above. Existing saved values retain their
+   meaning, but missing new keys use upstream defaults. In particular enable
+   downward guard tracking and disable Inverter Control restoration.
 3. Install/restart only with battery controls stopped and a single writer for
    the inverter. This code preparation does not install or trigger anything.
 4. Check device minimum, configured rates and maximum, then perform a supervised
@@ -117,7 +158,7 @@ not new standalone debug sensors.
 The regression suite executes production methods with explicit HA/Modbus boundary
 doubles. Migration tests cover old option keys, both SOC restore orders, device
 floor changes, guard policies, optional deadline, store fields and shared consumers.
-The 227 regression tests pass. All three real-HA smoke tools pass on HA 2026.10.4
+Validation includes regression tests and real-HA smoke tools on HA 2026.10.4
 and 2026.11.1: forms, RestoreNumber removal, poll shutdown, full entry setup,
 charge/stop/hold services, reload/restore and unload, using simulated transport.
 See `tests/README.md` for commands.

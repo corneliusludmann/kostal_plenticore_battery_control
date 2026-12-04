@@ -60,7 +60,7 @@ class Transport:
         self.values[address] = value
 
 
-async def smoke(config_dir):
+async def smoke(config_dir, upstream_profile=False):
     Path(config_dir, 'custom_components').symlink_to(ROOT / 'custom_components', target_is_directory=True)
     hass = HomeAssistant(config_dir)
     frame.async_setup(hass)
@@ -77,9 +77,9 @@ async def smoke(config_dir):
     entry = ConfigEntry(version=1, minor_version=1, domain=DOMAIN, title='Smoke',
                         source='user', unique_id='smoke', discovery_keys={}, subentries_data=[],
                         data={'host':'unused.invalid','modbus_timeout':30},
-                        options={'max_control_power_w':8500, 'auto_resume_on_recovery':False,
+                        options={} if upstream_profile else {'max_control_power_w':8500, 'auto_resume_on_recovery':False,
                                  'charge_max_duration_minutes':180, 'control_max_data_age':60,
-                                 'hold_use_discharge_limit':True})
+                                 'hold_use_discharge_limit':True, 'residual_guard_track_soc':True, 'restore_inverter_control':False})
     with patch.object(integration, 'KostalModbusHandler', Transport):
         await hass.config_entries.async_add(entry)
         await hass.async_block_till_done()
@@ -92,8 +92,11 @@ async def smoke(config_dir):
         data = hass.data[DOMAIN][entry.entry_id]
         await data.coordinator.async_refresh()
         assert data.soc_limits_ready
-        assert data.max_control_power_w == 8500
-        assert data.residual_guard_track_soc
+        assert data.max_control_power_w == (None if upstream_profile else 8500)
+        assert data.residual_guard_track_soc is (not upstream_profile)
+        assert data.restore_inverter_control is upstream_profile
+        assert data.auto_resume_on_recovery is upstream_profile
+        assert data.charge_max_duration_minutes == (0 if upstream_profile else 180)
         assert not data.handler.writes  # initial restore/setup quiet period
         data.last_stop_time = 0
         data.handler.last_write_time = 0
@@ -124,7 +127,7 @@ async def smoke(config_dir):
         data.handler.values[REG_BATTERY_POWER] = 0
         await data.coordinator.async_refresh()
         await hold._async_handle_loop_tick()
-        assert data.handler.writes[-2:] == [(1040, 0), (1042, 39)]
+        assert data.handler.writes[-2:] == [(1040, 0), (1042, 40 if upstream_profile else 39)]
         await hass.services.async_call('switch', 'turn_off',
             {'entity_id': entity('switch', SWITCH_BLOCK_DISCHARGE)}, blocking=True)
         before_reload = data.handler
@@ -141,11 +144,11 @@ async def smoke(config_dir):
         await hass.async_block_till_done()
         assert current.handler.closed and not current.coordinator._poll_tasks
         assert entry.entry_id not in hass.data[DOMAIN]
-    print('PASS: full real-HA setup, service charge/stop/hold, reload/restore and unload; simulated transport')
+    print(('upstream defaults: ' if upstream_profile else 'explicit fork profile: ') + 'PASS: full real-HA setup, service charge/stop/hold, reload/restore and unload; simulated transport')
     await hass.async_stop(force=True)
 
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.WARNING)
     with tempfile.TemporaryDirectory(prefix='kostal-entry-smoke-') as config_dir:
-        asyncio.run(asyncio.wait_for(smoke(config_dir), timeout=60))
+        asyncio.run(asyncio.wait_for(smoke(config_dir, upstream_profile="--upstream" in sys.argv), timeout=60))

@@ -556,7 +556,7 @@ class KostalData:
     discharge_hold_min_soc: float | None = None
     discharge_hold_owner: str | None = None
     # Points added on top of every discharge hold's SOC (options flow) — see hold_min_soc
-    residual_guard_track_soc: bool = True
+    residual_guard_track_soc: bool = False
     hold_soc_offset: float = DEFAULT_HOLD_SOC_OFFSET
     # Holds block 1040 instead of writing 1042 (options flow)
     hold_use_discharge_limit: bool = DEFAULT_HOLD_USE_DISCHARGE_LIMIT
@@ -576,10 +576,11 @@ class KostalData:
     control_values_valid: bool = False
     soc_limits_valid: bool = True
     soc_limits_ready: bool = False
-    control_max_data_age: float = 60.0
-    charge_max_duration_minutes: int = 60
+    control_max_data_age: float = 0.0
+    charge_max_duration_minutes: int = 0
     shutting_down: bool = False
-    auto_resume_on_recovery: bool = False
+    restore_inverter_control: bool = True
+    auto_resume_on_recovery: bool = True
     communication_ok: bool = True
     last_error: str | None = None
     control_fault_latched: bool = False
@@ -605,7 +606,8 @@ class KostalData:
         return (
             not self.shutting_down and self.communication_ok and self.control_values_valid and self.soc_limits_valid and self.soc_limits_ready
             and self.last_control_update is not None
-            and 0 <= time.monotonic() - self.last_control_update <= self.control_max_data_age
+            and (self.control_max_data_age == 0
+                 or 0 <= time.monotonic() - self.last_control_update <= self.control_max_data_age)
         )
 
     def register_runtime_switch(self, switch: Any) -> None:
@@ -1236,7 +1238,7 @@ def _apply_hold_options(options: Any, data: KostalData) -> None:
     data.hold_use_discharge_limit = bool(
         options.get(CONF_HOLD_USE_DISCHARGE_LIMIT, DEFAULT_HOLD_USE_DISCHARGE_LIMIT)
     )
-    data.residual_guard_track_soc = options.get("residual_guard_track_soc", True)
+    data.residual_guard_track_soc = options.get("residual_guard_track_soc", False)
     offset = float(options.get(CONF_HOLD_SOC_OFFSET, DEFAULT_HOLD_SOC_OFFSET))
     data.hold_soc_offset = min(HOLD_SOC_OFFSET_RANGE[1], max(HOLD_SOC_OFFSET_RANGE[0], offset))
 
@@ -1288,15 +1290,16 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 def _apply_safety_options(options: Any, data: KostalData) -> None:
     """Validate stored options as well as UI input before enabling writes."""
-    resume = options.get("auto_resume_on_recovery", False)
-    age = options.get("control_max_data_age", 60)
-    duration = options.get("charge_max_duration_minutes", 60)
+    resume = options.get("auto_resume_on_recovery", True)
+    age = options.get("control_max_data_age", 0)
+    duration = options.get("charge_max_duration_minutes", 0)
     if not isinstance(resume, bool):
         raise ValueError("auto_resume_on_recovery must be a boolean")
-    if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age) or not 10 <= age <= 300:
-        raise ValueError("control_max_data_age must be between 10 and 300 seconds")
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age) or not 0 <= age <= 300:
+        raise ValueError("control_max_data_age must be between 0 and 300 seconds")
     if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration != int(duration) or not 0 <= duration <= 1440:
         raise ValueError("charge_max_duration_minutes must be an integer between 0 and 1440")
+    data.restore_inverter_control = options.get("restore_inverter_control", True)
     data.auto_resume_on_recovery = resume
     data.control_max_data_age = float(age)
     data.charge_max_duration_minutes = int(duration)

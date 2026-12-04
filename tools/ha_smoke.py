@@ -49,7 +49,8 @@ async def smoke(config_dir: str) -> None:
     )
     timeout = next(field for field in fields if field["name"] == "modbus_timeout")
     assert timeout["type"] == "integer"
-    assert (timeout["valueMin"], timeout["valueMax"], timeout["default"]) == (10, 3600, 30)
+    assert (timeout["valueMin"], timeout["default"]) == (1, 30)
+    assert "valueMax" not in timeout
     assert len(fields) == 3
     print(f"PASS: real HA {const.__version__} configuration form serialization")
 
