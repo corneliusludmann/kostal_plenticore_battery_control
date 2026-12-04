@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -32,6 +33,7 @@ from .const import (
     BATTERY_MGMT_MODE_MODBUS, BATTERY_MGMT_MODE_MAP,
     SENSOR_TYPE_KSEM, SENSOR_TYPE_NONE,
     CONF_SOURCE_GRID_POWER_ENTITY,
+    CONF_MAX_CONTROL_POWER_W,
     CONF_GRID_TARGET_W, DEFAULT_GRID_TARGET_W,
     CONF_GRID_DEADBAND_W, DEFAULT_GRID_DEADBAND_W,
     CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W,
@@ -41,9 +43,36 @@ from .const import (
     CONF_HOLD_SOC_OFFSET, DEFAULT_HOLD_SOC_OFFSET, HOLD_SOC_OFFSET_RANGE,
     CONF_HOLD_USE_DISCHARGE_LIMIT, DEFAULT_HOLD_USE_DISCHARGE_LIMIT,
 )
-from .modbus_handler import KostalModbusHandler
+from .modbus_handler import KostalModbusHandler, validate_modbus_timeout
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def validate_control_options(options: dict[str, Any]) -> None:
+    """Validate safety options at both the UI and stored-config boundaries."""
+    bounds = {
+        CONF_MAX_CONTROL_POWER_W: (100, 50000),
+        "control_max_data_age": (10, 300),
+        "charge_max_duration_minutes": (0, 1440),
+        CONF_HOLD_SOC_OFFSET: HOLD_SOC_OFFSET_RANGE,
+        CONF_GRID_TARGET_W: (-20000, 20000),
+        CONF_GRID_DEADBAND_W: (0, 5000),
+        CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W: (0, 50000),
+        CONF_EXTERNAL_CONTROL_MAX_CHARGE_W: (0, 50000),
+        CONF_EXTERNAL_CONTROL_HYSTERESIS_W: (0, 5000),
+        CONF_EXTERNAL_CONTROL_EMA_ALPHA: (MIN_EXTERNAL_CONTROL_EMA_ALPHA, 1),
+    }
+    for key, (minimum, maximum) in bounds.items():
+        value = options.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"Invalid value for {key}")
+        if key in ("control_max_data_age", "charge_max_duration_minutes", CONF_MAX_CONTROL_POWER_W) and value != int(value):
+            raise ValueError(f"{key} must be a whole number")
+    for key in ("auto_resume_on_recovery", "residual_guard_track_soc", CONF_HOLD_USE_DISCHARGE_LIMIT):
+        if key in options and not isinstance(options[key], bool):
+            raise ValueError(f"{key} must be a boolean")
 
 
 def _has_smart_meter(sensor_type: int | None) -> bool:
@@ -93,6 +122,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         
         if user_input is not None:
+            validate_modbus_timeout(user_input[CONF_MODBUS_TIMEOUT])
             handler = KostalModbusHandler(
                 user_input[CONF_HOST],
                 DEFAULT_PORT,
@@ -129,7 +159,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         data_schema = vol.Schema(
             {
                 vol.Required(CONF_HOST): str,
-                vol.Required(CONF_MODBUS_TIMEOUT, default=DEFAULT_MODBUS_TIMEOUT): int,
+                vol.Required(CONF_MODBUS_TIMEOUT, default=DEFAULT_MODBUS_TIMEOUT): vol.All(int, vol.Range(min=10, max=3600)),
                 vol.Required(CONF_INVERTER_TYPE, default=INVERTER_TYPE_HYBRID): SelectSelector(
                     SelectSelectorConfig(
                         options=[
@@ -247,21 +277,37 @@ class KostalOptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        max_power = self._max_battery_power_w()
         if user_input is not None:
+            try:
+                validate_control_options(user_input)
+            except (TypeError, ValueError):
+                result = await self.async_step_init()
+                result["errors"] = {"base": "invalid_options"}
+                return result
             if not user_input.get(CONF_SOURCE_GRID_POWER_ENTITY):
                 user_input.pop(CONF_SOURCE_GRID_POWER_ENTITY, None)
             for key in (CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W, CONF_EXTERNAL_CONTROL_MAX_CHARGE_W):
                 value = user_input.get(key)
-                # Empty, or the battery maximum or above: store nothing, so the
-                # limit follows the maximum battery control power
-                if value is None or (max_power is not None and value >= max_power):
+                # Preserve explicit limits even when today's maximum is lower.
+                # Only a blank field opts into following the maximum. Otherwise
+                # raising the global override could silently discard a lower cap.
+                if value is None:
                     user_input.pop(key, None)
             return self.async_create_entry(data=user_input)
 
         current = self.config_entry.options
         schema = vol.Schema(
             {
+                vol.Optional(
+                    CONF_MAX_CONTROL_POWER_W,
+                    description={"suggested_value": current.get(CONF_MAX_CONTROL_POWER_W)},
+                ): _number_selector(100, 50000, 100, "W"),
+                vol.Optional("auto_resume_on_recovery", default=current.get("auto_resume_on_recovery", False)): BooleanSelector(),
+                vol.Optional("residual_guard_track_soc", default=current.get("residual_guard_track_soc", True)): BooleanSelector(),
+                vol.Optional("control_max_data_age", default=current.get("control_max_data_age", 60)):
+                    _number_selector(10, 300, 1, "s"),
+                vol.Optional("charge_max_duration_minutes", default=current.get("charge_max_duration_minutes", 60)):
+                    _number_selector(0, 1440, 1, "min"),
                 vol.Optional(
                     CONF_HOLD_SOC_OFFSET,
                     default=current.get(CONF_HOLD_SOC_OFFSET, DEFAULT_HOLD_SOC_OFFSET),
@@ -283,11 +329,11 @@ class KostalOptionsFlowHandler(config_entries.OptionsFlow):
                 # to follow the battery maximum again
                 vol.Optional(
                     CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W,
-                    description={"suggested_value": current.get(CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W, max_power)},
+                    description={"suggested_value": current.get(CONF_EXTERNAL_CONTROL_MAX_DISCHARGE_W)},
                 ): _number_selector(0.0, 50000.0, 100.0, "W"),
                 vol.Optional(
                     CONF_EXTERNAL_CONTROL_MAX_CHARGE_W,
-                    description={"suggested_value": current.get(CONF_EXTERNAL_CONTROL_MAX_CHARGE_W, max_power)},
+                    description={"suggested_value": current.get(CONF_EXTERNAL_CONTROL_MAX_CHARGE_W)},
                 ): _number_selector(0.0, 50000.0, 100.0, "W"),
                 vol.Optional(
                     CONF_EXTERNAL_CONTROL_HYSTERESIS_W,
@@ -305,11 +351,6 @@ class KostalOptionsFlowHandler(config_entries.OptionsFlow):
             data_schema=schema,
             description_placeholders={"meter_note": self._meter_note()},
         )
-
-    def _max_battery_power_w(self) -> float | None:
-        """Maximum battery control power rounded up to 100 W, when the integration knows it."""
-        data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
-        return data.max_battery_power_step_w() if data is not None else None
 
     def _meter_note(self) -> str:
         data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)

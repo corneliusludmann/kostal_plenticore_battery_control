@@ -4,6 +4,7 @@ DOMAIN = "kostal_modbus_control"
 CONF_PORT = "port"
 CONF_UNIT_ID = "unit_id"
 CONF_MODBUS_TIMEOUT = "modbus_timeout"  # The configured timeout on the inverter
+CONF_MAX_CONTROL_POWER_W = "max_control_power_w"
 CONF_INVERTER_TYPE = "inverter_type"
 INVERTER_TYPE_HYBRID = "hybrid"
 INVERTER_TYPE_BI = "bi"
@@ -17,7 +18,8 @@ REG_MODBUS_BYTE_ORDER = 5        # Modbus byte order - U16 (0x05) 0=little-endia
 REG_MANUFACTURER = 535        # Inverter Manufacturer (String 16)
 REG_MODEL = 768               # Productname (String 32)
 REG_POWER_CLASS = 800         # Power class e.g. "10" (String 32). "7.0" on a G1, "L G3" on a G3
-REG_INVERTER_MAX_POWER = 531  # Inverter max power (W) - U16 (0x213). 6999 on a G1 7.0, 15000 on a G3 L 15 kW
+REG_INVERTER_MAX_POWER = 531  # U16 mantissa; apply the signed factor in 532
+REG_INVERTER_MAX_POWER_SCALE = 532  # S16 decimal exponent
 REG_SERIAL = 559              # Inverter Serial Number (String 16)
 REG_SOFTWARE_VERSION = 58     # Overall software version (UI / SW) - String 13 (0x3A)
 SOFTWARE_VERSION_LENGTH = 13  # Registers, per the Kostal register table
@@ -70,6 +72,7 @@ BATTERY_MAX_VOLTAGE_RANGE = (100.0, 1000.0)
 KEY_BATTERY_MAX_VOLTAGE_SUNSPEC = "battery_max_voltage_sunspec"
 # What the maximum battery control power is based on, shown by the
 # Battery Max Control Power Source sensor
+MAX_POWER_SOURCE_CONFIGURED = "Configured maximum"
 MAX_POWER_SOURCE_SUNSPEC = "Reported by the inverter (SunSpec)"
 MAX_POWER_SOURCE_LEARNED = "Learned after full charge"
 MAX_POWER_SOURCE_INVERTER_MAX_POWER = "Inverter max power (waiting for full charge)"

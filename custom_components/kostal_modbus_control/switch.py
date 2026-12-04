@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import asyncio
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
@@ -70,7 +71,7 @@ from .const import (
     SIGNAL_INVERTER_CONTROL_UPDATED,
     SIGNAL_PREDBAT_STATUS_UPDATED,
 )
-from .modbus_handler import KostalModbusHandler
+from .modbus_handler import KostalModbusHandler, CONTROL_WRITE_GUARD, KostalModbusWriteAborted
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -157,6 +158,9 @@ class KostalBaseSwitch(SwitchEntity):
         self._related_switches = []
         self._faulted = False
         self._resume_pending = False
+        self._removed = False
+        self._charge_deadline = None
+        self._deadline_timer = None
         
         # Calculate derived timings
         # Loop interval = Inverter Timeout / 2 (send twice per timeout period)
@@ -173,8 +177,15 @@ class KostalBaseSwitch(SwitchEntity):
     async def async_will_remove_from_hass(self) -> None:
         # Stop the write loop on unload/reload — otherwise the removed entity
         # keeps writing through the handler, which reconnects by itself
+        self._removed = True
+        self._attr_is_on = False
         self._cancel_start_task()
         self._cancel_loop_timer()
+        self._cancel_deadline()
+        await self._drain_start_task()
+        async with self._data.control_lock:
+            self._clear_local_control_state()
+            self._data.last_stop_time = time.time()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -189,15 +200,38 @@ class KostalBaseSwitch(SwitchEntity):
             "resume_pending": self._resume_pending,
             "loop_running": self._remove_timer is not None,
             "auto_resume_enabled": self._should_auto_resume_on_recovery(),
+            "charge_seconds_remaining": None if self._charge_deadline is None else max(0, round(self._charge_deadline - time.monotonic())),
         }
 
     def _should_auto_resume_on_recovery(self) -> bool:
-        return self._auto_resume_on_recovery
+        return self._auto_resume_on_recovery and self._data.auto_resume_on_recovery and not self._deadline_expired()
+
+    def _deadline_expired(self) -> bool:
+        return self._charge_deadline is not None and time.monotonic() >= self._charge_deadline
+
+    def _cancel_deadline(self) -> None:
+        if self._deadline_timer is not None:
+            self._deadline_timer()
+            self._deadline_timer = None
+
+    async def _expire_charge(self, _now=None) -> None:
+        await self.async_turn_off()
+
+    def _write_allowed(self) -> bool:
+        return (self._attr_is_on and not self._removed and not self._deadline_expired()
+                and self._data.control_data_fresh()
+                and max(self._data.min_soc, self._data.min_soc_floor()) <= self._data.max_soc)
 
     def _cancel_loop_timer(self) -> None:
         if self._remove_timer:
             self._remove_timer()
             self._remove_timer = None
+
+    async def _drain_start_task(self) -> None:
+        task = self._start_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _cancel_start_task(self) -> None:
         if self._start_task is not None and not self._start_task.done():
@@ -235,11 +269,32 @@ class KostalBaseSwitch(SwitchEntity):
             return
         self._start_task = self.hass.async_create_task(self._run_start_loop(reason))
 
+    def handle_connection_lost(self) -> None:
+        """Revoke permission immediately, even between two control ticks."""
+        if not self._attr_is_on:
+            return
+        self._cancel_loop_timer()
+        self._cancel_start_task()
+        self._faulted = True
+        self._on_communication_fault()
+        if self._should_auto_resume_on_recovery():
+            self._set_resume_pending(True)
+        elif not self._keep_enabled_on_fault:
+            self._attr_is_on = False
+            self._clear_local_control_state()
+            self._set_resume_pending(False)
+            self._cancel_deadline()
+        if not self._keep_enabled_on_fault:
+            self._data.last_stop_time = time.time()
+        self.async_write_ha_state()
+
     def handle_connection_restored(self) -> None:
         if self._keep_enabled_on_fault:
             if self._attr_is_on and self._faulted:
                 _LOGGER.info("%s cleared communication fault after recovery", self.name)
                 self._faulted = False
+                if self._remove_timer is None:
+                    self._schedule_start_loop("monitor recovery")
                 self.async_write_ha_state()
             return
 
@@ -259,7 +314,13 @@ class KostalBaseSwitch(SwitchEntity):
 
     async def _run_start_loop(self, reason: str) -> None:
         try:
-            await self._start_loop()
+            # A stop by another control can extend settling while startup waits.
+            # Retry instead of leaving an enabled switch with no running timer.
+            while self._attr_is_on and not self._removed:
+                await self._start_loop()
+                if self._remove_timer is not None or self._faulted or not self._attr_is_on:
+                    break
+                await asyncio.sleep(max(0.1, self._data.control_settle_remaining()))
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -269,7 +330,20 @@ class KostalBaseSwitch(SwitchEntity):
 
     async def _run_guarded_action(self, action, phase: str, *args) -> bool:
         try:
-            await asyncio.wait_for(action(*args), timeout=self._action_timeout)
+            async with self._data.control_lock:
+                if not self._attr_is_on or self._removed:
+                    return False
+                if self._data.control_settling():
+                    return False
+                if not self._write_allowed():
+                    raise KostalModbusWriteAborted("Control data is stale, settling, or the charge session expired")
+                token = CONTROL_WRITE_GUARD.set(self._write_allowed)
+                try:
+                    await asyncio.wait_for(action(*args), timeout=self._action_timeout)
+                finally:
+                    CONTROL_WRITE_GUARD.reset(token)
+                    if not self._attr_is_on:
+                        self._clear_local_control_state()
             return True
         except asyncio.CancelledError:
             raise
@@ -279,12 +353,13 @@ class KostalBaseSwitch(SwitchEntity):
 
     async def _handle_runtime_fault(self, err: Exception, phase: str) -> None:
         if not self._attr_is_on:
+            self._clear_local_control_state()
             return
 
         self._cancel_loop_timer()
         self._data.mark_communication_lost(f"{self.name}: {err}")
         self._faulted = True
-        await self._data.handler.close()
+        self._data.last_stop_time = time.time()
         self._on_communication_fault()
 
         if self._should_auto_resume_on_recovery():
@@ -317,10 +392,21 @@ class KostalBaseSwitch(SwitchEntity):
             )
             self._write_activity(f"turned off after {phase} failure")
 
+        if not self._attr_is_on:
+            self._clear_local_control_state()
+            self._cancel_deadline()
+        await self._data.handler.close()
         self.async_write_ha_state()
 
     def _on_communication_fault(self) -> None:
         """Hook for subclasses that need to clear transient runtime state."""
+
+    def _clear_local_control_state(self) -> None:
+        """Retire this writer's intent even when transport cleanup is impossible."""
+        if self._data.discharge_hold_owner == self._key:
+            self._data.discharge_hold_min_soc = None
+            self._data.discharge_hold_owner = None
+            self._data.clear_discharge_limit_guard()
 
     async def _async_handle_loop_tick(self, *args) -> None:
         if not self._attr_is_on:
@@ -328,17 +414,33 @@ class KostalBaseSwitch(SwitchEntity):
         await self._run_guarded_action(self._loop_action, "periodic loop", *args)
 
     async def _run_stop_action(self) -> None:
+        # Stop has already revoked is_on, so it needs its own transport guard.
+        token = CONTROL_WRITE_GUARD.set(
+            lambda: not self._removed and self._data.control_data_fresh()
+        )
         try:
             await asyncio.wait_for(self._stop_action(), timeout=self._action_timeout)
         except asyncio.CancelledError:
             raise
+        except KostalModbusWriteAborted:
+            pass  # Revoked while waiting for the transport; let commands expire.
         except Exception as err:
             self._data.mark_communication_lost(f"{self.name}: {err}")
             _LOGGER.warning("%s stop action failed: %s", self.name, err)
             await self._data.handler.close()
+        finally:
+            CONTROL_WRITE_GUARD.reset(token)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the switch on."""
+        async with self._data.transition_lock:
+            await self._turn_on_locked(**kwargs)
+
+    async def _turn_on_locked(self, **kwargs: Any) -> None:
+        """Turn the switch on with exclusive ownership of the transition."""
+        if self._removed:
+            return
+        if not self._data.control_data_fresh():
+            raise ValueError("Fresh battery data and Modbus battery management are required")
         if self._attr_is_on:
             _LOGGER.debug("%s turn_on ignored because switch is already on", self.name)
             self.async_write_ha_state()
@@ -348,12 +450,19 @@ class KostalBaseSwitch(SwitchEntity):
         for switch in self._related_switches:
             if switch is not self:
                 if switch.is_on:
-                    await switch.async_turn_off()
+                    await switch._turn_off_locked()
                 await switch.async_release_background_hold()
 
         self._faulted = False
         self._set_resume_pending(False)
         self._attr_is_on = True
+        self._charge_deadline = None
+        self._cancel_deadline()
+        if self._key == SWITCH_CHARGE_START and self._data.charge_max_duration_minutes:
+            duration = self._data.charge_max_duration_minutes * 60
+            self._charge_deadline = time.monotonic() + duration
+            self._cancel_deadline()
+            self._deadline_timer = async_call_later(self.hass, duration, self._expire_charge)
         self.async_write_ha_state()
         self._schedule_start_loop("manual start")
 
@@ -379,17 +488,31 @@ class KostalBaseSwitch(SwitchEntity):
             self._start_periodic_loop()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the switch off."""
-        if not self._attr_is_on:
-            self.async_write_ha_state()
-            return
+        async with self._data.transition_lock:
+            await self._turn_off_locked()
 
+    async def _turn_off_locked(self) -> None:
+        """Revoke the writer before draining actions, then establish write silence."""
+        was_on = self._attr_is_on
+        self._attr_is_on = False
         self._cancel_start_task()
         self._cancel_loop_timer()
+        self._cancel_deadline()
         self._faulted = False
         self._set_resume_pending(False)
-        self._attr_is_on = False
-        await self._run_stop_action()
+        await self._drain_start_task()
+        async with self._data.control_lock:
+            had_hold = self._data.discharge_hold_owner == self._key
+            try:
+                if was_on:
+                    if self._data.control_data_fresh():
+                        await self._run_stop_action()
+            finally:
+                self._clear_local_control_state()
+                if was_on or had_hold:
+                    # Timestamp after the final write, not before waiting for a busy transport.
+                    if not self._keep_enabled_on_fault:
+                        self._data.last_stop_time = time.time()
         self.async_write_ha_state()
 
     def _max_charge_watts(self) -> float:
@@ -408,6 +531,7 @@ class KostalBaseSwitch(SwitchEntity):
 
     async def _hold_discharge_at(self, soc_percent: float) -> None:
         """Stop discharging at soc_percent — see KostalData.async_write_discharge_hold."""
+        self._data.discharge_hold_owner = self._key
         await self._data.async_write_discharge_hold(soc_percent)
 
     async def _release_discharge_hold(self) -> None:
@@ -415,6 +539,9 @@ class KostalBaseSwitch(SwitchEntity):
 
         The min SOC number keeps writing its own limit if one is set.
         """
+        if self._data.discharge_hold_owner not in (None, self._key):
+            return
+        self._data.discharge_hold_owner = None
         await self._data.async_release_discharge_hold()
 
     async def _write_power_setpoint(self, watts: float) -> None:
@@ -510,6 +637,47 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         self._predbat_low_power_export_since: float | None = None
         self._reserve_holding: bool = False
         self._reserve_hold_lock = asyncio.Lock()
+        self._predbat_expected = False
+
+    def _predbat_inputs_valid(self) -> bool:
+        """Remember a configured Predbat source throughout this charge session."""
+        state = self.hass.states.get(PREDBAT_MODE_ENTITY)
+        if state is None:
+            return not self._predbat_expected
+        self._predbat_expected = True
+        if state.state in {"unknown", "unavailable", "none", "None", ""}:
+            return False
+        return state.state not in PREDBAT_ACTIVE_MODES or self._predbat_best_charge_limit() is not None
+
+    def _write_allowed(self) -> bool:
+        return super()._write_allowed() and self._predbat_inputs_valid()
+
+    async def _write_power_setpoint(self, watts: float) -> None:
+        # A new poll can lower EMS headroom while this command waits for I/O.
+        guard = CONTROL_WRITE_GUARD.get()
+        def allowed() -> bool:
+            monitor = self._data.runtime_switches.get(SWITCH_EMS)
+            return ((guard is None or guard()) and (
+                watts >= 0 or monitor is None or not monitor.is_on
+                or abs(watts) <= self._charge_target_watts()
+            ))
+        token = CONTROL_WRITE_GUARD.set(allowed)
+        try:
+            await super()._write_power_setpoint(watts)
+        finally:
+            CONTROL_WRITE_GUARD.reset(token)
+
+    def _clear_local_control_state(self) -> None:
+        super()._clear_local_control_state()
+        self._predbat_was_charging = None
+        self._predbat_discharge_blocked = False
+        self._predbat_startup_block_until = None
+        self._predbat_low_power_capping = False
+        self._predbat_low_power_suspended = False
+        self._predbat_low_power_export_since = None
+        self._predbat_expected = False
+        self._reserve_holding = False
+        self._set_predbat_status("Inactive")
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -554,7 +722,8 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         if state is None:
             return None
         try:
-            return float(state.state)
+            value = float(state.state)
+            return value if math.isfinite(value) else None
         except (ValueError, TypeError):
             return None
 
@@ -567,13 +736,18 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         """
         if self._attr_is_on or self._reserve_hold_lock.locked():
             return
-        async with self._reserve_hold_lock:
+        async with self._data.control_lock, self._reserve_hold_lock:
+            if self._removed or not self._data.control_data_fresh():
+                return
+            token = CONTROL_WRITE_GUARD.set(lambda: not self._removed and self._data.control_data_fresh() and not self._data.control_settling())
             try:
                 await self._evaluate_reserve_hold()
             except Exception as err:
                 self._data.mark_communication_lost(f"{self.name} reserve hold: {err}")
                 _LOGGER.warning("Predbat reserve hold: write failed: %s", err)
                 await self._data.handler.close()
+            finally:
+                CONTROL_WRITE_GUARD.reset(token)
 
     async def _evaluate_reserve_hold(self) -> None:
         if self._attr_is_on:
@@ -630,13 +804,18 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         await self._release_discharge_hold()
 
     async def async_release_background_hold(self) -> None:
-        async with self._reserve_hold_lock:
+        async with self._data.control_lock, self._reserve_hold_lock:
+            if self._removed or not self._data.control_data_fresh() or self._data.control_settling():
+                return
+            token = CONTROL_WRITE_GUARD.set(lambda: not self._removed and self._data.control_data_fresh() and not self._data.control_settling())
             try:
                 await self._release_reserve_hold()
             except Exception as err:
                 self._data.mark_communication_lost(f"{self.name} reserve hold: {err}")
                 _LOGGER.warning("Predbat reserve hold: release failed: %s", err)
                 await self._data.handler.close()
+            finally:
+                CONTROL_WRITE_GUARD.reset(token)
 
     def _is_predbat_active(self) -> bool:
         """Return True when select.predbat_mode exists and is in an active control mode."""
@@ -808,7 +987,8 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         if state is None:
             return None
         try:
-            return float(state.state)
+            value = float(state.state)
+            return value if math.isfinite(value) and 0 <= value <= 100 else None
         except (ValueError, TypeError):
             return None
 
@@ -961,6 +1141,8 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
         if not self._attr_is_on:
             self._set_predbat_status("Inactive")
             return
+        if not self._predbat_inputs_valid():
+            raise KostalModbusWriteAborted("Predbat control inputs are unavailable")
         if self._is_predbat_active():
             await self._predbat_loop_action()
         else:
@@ -980,8 +1162,19 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
     def _charge_target_watts(self) -> float:
         """Charge rate in Watts, capped by EMS Grid Protection while it is active."""
         target_watts = abs(self._data.charge_power_w())
-        if self._data.ems_status != "Inactive" and self._data.ems_charge_limit_w is not None:
-            target_watts = min(target_watts, self._data.ems_charge_limit_w)
+        monitor = self._data.runtime_switches.get(SWITCH_EMS)
+        if monitor is not None and monitor.is_on:
+            readings = self._data.coordinator.data if self._data.coordinator else None
+            if not readings or not all(
+                isinstance(readings.get(reg), (int, float)) and math.isfinite(readings[reg])
+                for reg in (REG_CURRENT_PHASE1, REG_CURRENT_PHASE2, REG_CURRENT_PHASE3)
+            ):
+                return 0.0
+            # Until the enabled monitor has evaluated its first sample, do not charge.
+            limit = self._data.ems_charge_limit_w
+            if limit is None or not math.isfinite(limit):
+                return 0.0
+            target_watts = min(target_watts, max(0.0, limit), monitor.safe_charge_limit_watts())
         return target_watts
 
     async def _predbat_loop_action(self) -> None:
@@ -998,8 +1191,7 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
                 charge_start_limit,
                 hold_limit,
             )
-            self._set_predbat_status("Waiting")
-            return
+            raise KostalModbusWriteAborted("Predbat charge target is unavailable")
         assert soc is not None and hold_limit is not None
 
         if self._predbat_car_hold_active():
@@ -1148,8 +1340,7 @@ class KostalChargeStartSwitch(KostalBaseSwitch):
             # Close the Modbus connection so the inverter sees a clean disconnect.
             # It will reconnect automatically on the next read/write.
             await self._data.handler.close()
-        # Let the reserve hold take over now rather than on its next tick
-        await self._async_reserve_hold_tick()
+        # The independent reserve timer can take over after the settling interval.
 
     def _on_communication_fault(self) -> None:
         self._set_predbat_status("Inactive")
@@ -1241,11 +1432,11 @@ class KostalEMSSwitch(KostalBaseSwitch, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Restore on/off state after HA restart."""
         last = await self.async_get_last_state()
-        if last is not None:
-            self._attr_is_on = last.state == "on"
-
+        # This is a non-writing protection monitor, not an active charge session.
+        self._attr_is_on = last is not None and last.state == "on"
+        self._data.ems_charge_limit_w = None
         if self._attr_is_on:
-            self._schedule_start_loop("state restore")
+            self._schedule_start_loop("restore protection")
 
         self.async_write_ha_state()
 
@@ -1300,12 +1491,46 @@ class KostalEMSSwitch(KostalBaseSwitch, RestoreEntity):
         phase2 = data.get(REG_CURRENT_PHASE2)
         phase3 = data.get(REG_CURRENT_PHASE3)
 
-        if phase1 is None or phase2 is None or phase3 is None:
-            _LOGGER.warning("EMS: Phase current read failed — skipping cycle")
+        if not all(isinstance(value, (int, float)) and math.isfinite(value)
+                   for value in (phase1, phase2, phase3)):
+            self._data.ems_charge_limit_w = 0.0
+            self._ems_smoothed_limit = 0.0
+            self._set_ems_status("Blocked")
+            _LOGGER.warning("EMS: Phase current unavailable — blocking charge until fresh readings recover")
             return
 
-        fuse_size = self._data.fuse_size
-        safe_limit_amps = fuse_size * EMS_SAFETY_MARGIN
+        charge_rate_watts = abs(self._data.charge_power_w())
+        raw_watts = self.safe_charge_limit_watts()
+
+        # Decreases enforce the physical headroom immediately. Only increases
+        # are smoothed; the requested limit is never a proxy for actual power.
+        EMA_ALPHA = 0.3
+        if self._ems_smoothed_limit is None or raw_watts <= self._ems_smoothed_limit:
+            self._ems_smoothed_limit = raw_watts
+        else:
+            self._ems_smoothed_limit += EMA_ALPHA * (raw_watts - self._ems_smoothed_limit)
+        target_watts = float(math.floor(self._ems_smoothed_limit))
+        if target_watts <= 0.0:
+            new_status = "Blocked"
+        elif target_watts < charge_rate_watts - POWER_RATE_STEP_W:
+            new_status = "Protecting"
+        else:
+            new_status = "Ok"
+        self._data.ems_charge_limit_w = target_watts
+        self._set_ems_status(new_status)
+
+    def safe_charge_limit_watts(self) -> float:
+        """Absolute charge ceiling from measured power and worst phase headroom."""
+        coordinator = self._data.coordinator
+        data = coordinator.data if coordinator is not None else None
+        if not data or not self._data.control_data_fresh():
+            return 0.0
+        phases = [data.get(reg) for reg in (REG_CURRENT_PHASE1, REG_CURRENT_PHASE2, REG_CURRENT_PHASE3)]
+        battery_power = data.get(REG_BATTERY_POWER)
+        if (not all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in phases)
+                or not isinstance(battery_power, (int, float)) or not math.isfinite(battery_power)):
+            return 0.0
+        safe_limit_amps = self._data.fuse_size * EMS_SAFETY_MARGIN
         voltages = [
             self._phase_voltage(data.get(address))
             for address in (REG_VOLTAGE_PHASE1, REG_VOLTAGE_PHASE2, REG_VOLTAGE_PHASE3)
@@ -1314,51 +1539,26 @@ class KostalEMSSwitch(KostalBaseSwitch, RestoreEntity):
         # Battery charging is spread evenly over the three phases, so each
         # phase allows its own current headroom times three at its voltage
         headroom_watts = min(
-            (safe_limit_amps - max(0.0, phase1)) * 3 * voltages[0],
-            (safe_limit_amps - max(0.0, phase2)) * 3 * voltages[1],
-            (safe_limit_amps - max(0.0, phase3)) * 3 * voltages[2],
+            (safe_limit_amps - phase) * 3 * voltage
+            for phase, voltage in zip(phases, voltages)
         )
-
-        charge_rate_watts = abs(self._data.charge_power_w())
-        prev_limit = self._ems_smoothed_limit if self._ems_smoothed_limit is not None else charge_rate_watts
-        raw_watts = max(0.0, min(prev_limit + headroom_watts, charge_rate_watts))
-
-        EMA_ALPHA = 0.3
-        if self._ems_smoothed_limit is None:
-            self._ems_smoothed_limit = raw_watts
-        else:
-            self._ems_smoothed_limit = EMA_ALPHA * raw_watts + (1 - EMA_ALPHA) * self._ems_smoothed_limit
-
-        target_watts = float(round(self._ems_smoothed_limit))
-
-        if target_watts <= 0.0:
-            new_status = "Blocked"
-        elif target_watts < charge_rate_watts - POWER_RATE_STEP_W:
-            # A margin keeps small moves of a rate that follows the battery
-            # voltage from reading as protection
-            new_status = "Protecting"
-        else:
-            new_status = "Ok"
-
-        _LOGGER.debug(
-            "EMS: phase=%.1f/%.1f/%.1f A at %.0f/%.0f/%.0f V, fuse=%sA, headroom=%.0f W, charge_rate=%.0f W → raw=%.0f W smooth=%.0f W (%s)",
-            phase1, phase2, phase3, *voltages, fuse_size,
-            headroom_watts, charge_rate_watts,
-            raw_watts, target_watts, new_status,
-        )
-
-        self._data.ems_charge_limit_w = target_watts
-        self._set_ems_status(new_status)
-        # EMS does NOT write to Modbus — Charge Start is the sole writer to the power setpoint
+        # Ending an existing discharge also consumes grid headroom. Keep the
+        # battery contribution signed rather than treating discharge as zero.
+        return float(math.floor(max(0.0, min(-battery_power + headroom_watts, abs(self._data.charge_power_w())))))
 
     @staticmethod
     def _phase_voltage(voltage: float | None) -> float:
         """Measured phase voltage, or the nominal voltage when the meter reports none."""
-        if voltage is None or voltage < 100.0:
+        if voltage is None or not math.isfinite(voltage) or voltage < 100.0:
             return EMS_PHASE_VOLTAGE
         return voltage
 
     async def _stop_action(self) -> None:
+        self._clear_local_control_state()
+        # EMS does NOT write to Modbus.
+
+    def _clear_local_control_state(self) -> None:
+        super()._clear_local_control_state()
         self._ems_smoothed_limit = None
         self._data.ems_charge_limit_w = None
         self._set_ems_status("Inactive")
@@ -1366,6 +1566,7 @@ class KostalEMSSwitch(KostalBaseSwitch, RestoreEntity):
 
     def _on_communication_fault(self) -> None:
         self._ems_smoothed_limit = None
+        self._data.ems_charge_limit_w = None
 
 
 class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
@@ -1445,13 +1646,16 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Restore inverter control state after HA restart."""
         last = await self.async_get_last_state()
-        if last is not None:
-            self._attr_is_on = last.state == "on"
-
-        if self._attr_is_on:
-            self._schedule_start_loop("state restore")
+        # Control requires a new explicit start after a Home Assistant restart.
+        self._attr_is_on = False
 
         self.async_write_ha_state()
+
+    def _write_allowed(self) -> bool:
+        reading = self._grid_reading_time()
+        return (super()._write_allowed() and reading is not None and reading.tzinfo is not None
+                and 0 <= (datetime.now(timezone.utc) - reading).total_seconds() <= self._data.control_max_data_age
+                and self._get_float_state(self._data.source_grid_power_entity) is not None)
 
     def _get_float_state(self, entity_id: str | None) -> float | None:
         if not entity_id:
@@ -1460,7 +1664,8 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
         if state is None or state.state in {"unknown", "unavailable", "none", "None"}:
             return None
         try:
-            return float(state.state)
+            value = float(state.state)
+            return value if math.isfinite(value) else None
         except (TypeError, ValueError):
             return None
 
@@ -1568,6 +1773,11 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
         # a load drop the battery undershoots. Repeat the last setpoint instead,
         # which also keeps the inverter's Modbus timeout from expiring.
         reading_time = self._grid_reading_time()
+        if reading_time is None or reading_time.tzinfo is None:
+            raise ValueError("Grid measurement has no valid timestamp")
+        age = (datetime.now(timezone.utc) - reading_time).total_seconds()
+        if not 0 <= age <= self._data.control_max_data_age or self._get_float_state(self._data.source_grid_power_entity) is None:
+            raise ValueError("Grid measurement is stale or non-finite")
         last_setpoint = self._data.last_inverter_control_setpoint_w
         if reading_time is not None and reading_time == self._last_grid_reading and last_setpoint is not None:
             _LOGGER.debug("Inverter Control: no new grid reading — repeating setpoint %.0fW", last_setpoint)
@@ -1582,8 +1792,7 @@ class KostalInverterControlSwitch(KostalBaseSwitch, RestoreEntity):
         inputs = self._grid_inputs(battery_power)
         if inputs is None:
             self._publish_state("Unavailable")
-            await self._write_power_setpoint(0.0)
-            return
+            raise ValueError("Required grid control measurements are unavailable")
 
         filtered_house_load = inputs["filtered_house_load"]
         proposed_watts, status = self._grid_target_watts(inputs)
